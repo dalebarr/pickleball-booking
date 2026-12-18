@@ -11,6 +11,7 @@ const U = require('./lib/util');
 const B = require('./lib/bookings');
 const R = require('./lib/reports');
 const Hall = require('./lib/hall');
+const A = require('./lib/audit');
 const { createBackend } = require('./lib/store');
 const { nzPublicHolidays } = require('./lib/holidays');
 
@@ -61,11 +62,28 @@ function sweep() {
   for (const b of B.sweepExpired(state)) saveBooking(b, null, 'expired');
 }
 
+// ---- Activity log ------------------------------------------------------------------------------
+// Who signed in and what they changed, for audit purposes (see lib/audit.js).
+
+function audit(req, kind, summary, changes, who) {
+  const entry = A.record(state, {
+    who: who || staffName(req),
+    ip: req ? clientIp(req) : '',
+    device: req ? A.deviceOf(req.headers['user-agent']) : '',
+    kind, summary, changes,
+  });
+  backend.saveAudit(state, entry);
+  broadcast({ kind: 'audit', by: clientId(req) });
+  return entry;
+}
+
+const bookingWord = (b) => (b.type === 'block' ? 'blocked time' : b.source === 'walkin' ? 'walk-in' : 'booking');
+
 // ---- Sessions and rate limits ------------------------------------------------------------------
 
-// Sessions are signed cookies ("expiry.signature"), so staff stay signed in when the
-// server restarts. The signature covers the password hash: changing the password
-// signs everyone else out.
+// Sessions are signed cookies ("expiry.name.signature"), so staff stay signed in when
+// the server restarts. The name is who signed in (for the activity log). The signature
+// covers the password hash: changing the password signs everyone else out.
 function sessionSecret() {
   if (!state.sessionSecret) {
     state.sessionSecret = crypto.randomBytes(32).toString('hex');
@@ -74,15 +92,16 @@ function sessionSecret() {
   return state.sessionSecret;
 }
 
-function signSession(exp) {
+function signSession(exp, name64) {
   return crypto.createHmac('sha256', sessionSecret())
-    .update(`${exp}.${state.auth ? state.auth.hash : ''}`)
+    .update(`${exp}.${name64}.${state.auth ? state.auth.hash : ''}`)
     .digest('base64url');
 }
 
-function newSession() {
+function newSession(name) {
   const exp = Date.now() + SESSION_HOURS * 3600000;
-  return `${exp}.${signSession(exp)}`;
+  const name64 = Buffer.from(name, 'utf8').toString('base64url');
+  return `${exp}.${name64}.${signSession(exp, name64)}`;
 }
 
 function parseCookies(req) {
@@ -109,17 +128,30 @@ function sessionCookie(req, token, maxAgeSeconds) {
   ].filter(Boolean).join('; ');
 }
 
-/** Expiry time (ms) of a valid staff session cookie, or 0 when there is none. */
-function sessionExpiry(req) {
-  if (!state.auth) return 0;
-  const [e, sig] = String(parseCookies(req).pb_session || '').split('.');
+/**
+ * The signed-in staff session: { exp, name }, or null. Sessions from before names
+ * were asked for ("expiry.signature") are no longer valid, so everyone signs in
+ * again once with their name.
+ */
+function session(req) {
+  if (!state.auth) return null;
+  const [e, name64, sig] = String(parseCookies(req).pb_session || '').split('.');
   const exp = Number(e);
-  if (!exp || exp < Date.now() || !sig) return 0;
-  const good = signSession(exp);
-  return sig.length === good.length && crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good)) ? exp : 0;
+  if (!exp || exp < Date.now() || !name64 || !sig) return null;
+  const good = signSession(exp, name64);
+  if (sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return null;
+  return { exp, name: Buffer.from(name64, 'base64url').toString('utf8') };
 }
 
+/** Expiry time (ms) of a valid staff session cookie, or 0 when there is none. */
+const sessionExpiry = (req) => (session(req) || { exp: 0 }).exp;
 const isAdmin = (req) => sessionExpiry(req) > 0;
+
+/** The name staff gave when they signed in. */
+const staffName = (req) => (session(req) || {}).name || 'Unknown';
+
+/** A staff member's name for sign-in and setup: 1 to 40 characters. */
+const cleanName = (v) => U.str(typeof v === 'string' ? v.replace(/\s+/g, ' ') : v, { name: 'Your name', min: 1, max: 40 });
 
 function clientIp(req) {
   return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || '?';
@@ -243,6 +275,7 @@ route('POST', '/api/public/bookings', ({ req, body }) => {
   const staff = isAdmin(req);
   if (!staff) rateLimit(req, 'book', 20, 3600000);
   const b = B.createPublicBooking(state, body, { staff });
+  if (staff) audit(req, 'booking', `Added booking ${A.bookingLabel(state.settings, b)} (booking page)`);
   saveBooking(b, req, 'created');
   return B.playerView(state, b);
 });
@@ -275,6 +308,7 @@ route('GET', '/api/admin/status', ({ req }) => {
     setupComplete: state.setupComplete,
     needsPassword: !state.auth,
     signedIn,
+    staffName: signedIn ? staffName(req) : null,
     // Staff-only pricing, never sent to players.
     plusRatePerHour: signedIn ? state.settings.plusRatePerHour : null,
   };
@@ -283,6 +317,7 @@ route('GET', '/api/admin/status', ({ req }) => {
 route('POST', '/api/admin/setup', ({ req, res, body }) => {
   if (state.auth) throw U.bad('This club is already set up. Sign in instead.', 409);
   rateLimit(req, 'login', 10, 900000);
+  const name = cleanName(body.name);
   const password = String(body.password || '');
   if (password.length < 8) throw U.bad('Choose a password with at least 8 characters');
   const settings = B.sanitizeSettings(state, { ...state.settings, ...(body.settings || {}) });
@@ -290,23 +325,30 @@ route('POST', '/api/admin/setup', ({ req, res, body }) => {
   state.auth = U.hashPassword(password);
   state.setupComplete = true;
   saveMeta();
-  res.setHeader('Set-Cookie', sessionCookie(req, newSession(), SESSION_HOURS * 3600));
+  audit(req, 'signin', 'Set up the club and signed in', [], name);
+  res.setHeader('Set-Cookie', sessionCookie(req, newSession(name), SESSION_HOURS * 3600));
   return { ok: true };
 });
 
 route('POST', '/api/admin/login', ({ req, res, body }) => {
   rateLimit(req, 'login', 10, 900000);
   if (!state.auth) throw U.bad('Finish club setup first', 409);
-  if (!U.checkPassword(body.password || '', state.auth)) throw U.bad('That password is not right', 401);
+  const name = cleanName(body.name);
+  if (!U.checkPassword(body.password || '', state.auth)) {
+    audit(req, 'signin', 'Failed sign-in: wrong password', [], name);
+    throw U.bad('That password is not right', 401);
+  }
   if (!state.setupComplete) {
     state.setupComplete = true;
     saveMeta();
   }
-  res.setHeader('Set-Cookie', sessionCookie(req, newSession(), SESSION_HOURS * 3600));
+  audit(req, 'signin', 'Signed in', [], name);
+  res.setHeader('Set-Cookie', sessionCookie(req, newSession(name), SESSION_HOURS * 3600));
   return { ok: true };
 });
 
 route('POST', '/api/admin/logout', ({ req, res }) => {
+  if (isAdmin(req)) audit(req, 'signin', 'Signed out');
   res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
   return { ok: true };
 });
@@ -317,10 +359,12 @@ route('POST', '/api/admin/password', ({ req, res, body }) => {
   if (!U.checkPassword(body.current || '', state.auth)) throw U.bad('Your current password is not right', 401);
   const next = String(body.password || '');
   if (next.length < 8) throw U.bad('Choose a new password with at least 8 characters');
+  const name = staffName(req);
   state.auth = U.hashPassword(next);
   saveMeta();
+  audit(req, 'signin', 'Changed the staff password (other devices signed out)', [], name);
   // Other devices are signed out; this one gets a fresh session.
-  res.setHeader('Set-Cookie', sessionCookie(req, newSession(), SESSION_HOURS * 3600));
+  res.setHeader('Set-Cookie', sessionCookie(req, newSession(name), SESSION_HOURS * 3600));
   return { ok: true };
 }, { admin: true });
 
@@ -336,8 +380,11 @@ route('GET', '/api/admin/settings', () => ({
 }), { admin: true });
 
 route('PUT', '/api/admin/settings', ({ req, body }) => {
+  const before = state.settings;
   state.settings = B.sanitizeSettings(state, body.settings || body);
   saveMeta();
+  const changes = A.settingsChanges(before, state.settings);
+  if (changes.length) audit(req, 'settings', `Changed ${changes.length} setting${changes.length === 1 ? '' : 's'}`, changes);
   broadcast({ kind: 'settings', by: clientId(req) });
   return { settings: state.settings };
 }, { admin: true });
@@ -376,24 +423,40 @@ route('GET', '/api/admin/bookings', ({ query }) => {
 route('POST', '/api/admin/walkins', ({ req, body }) => {
   const b = B.createPublicBooking(state, body, { walkIn: true });
   saveBooking(b, req, 'created');
+  audit(req, 'booking', `Added walk-in ${A.bookingLabel(state.settings, b)}`, b.date < U.nowIn(state.settings.timezone).date ? [{ field: 'Date', from: '', to: `${b.date} (past date)` }] : []);
   return { booking: b, view: B.playerView(state, b) };
 }, { admin: true });
+
+/** True when a staff save put a booking on a date whose session had ended (the staff override). */
+const usedPastOverride = (before, b) =>
+  b.source !== 'walkin' && (!before || before.date !== b.date || before.court !== b.court) && B.sessionEnded(state.settings, b);
+const OVERRIDE_CHANGE = { field: 'Staff override', from: '', to: 'Saved on a past date' };
 
 route('POST', '/api/admin/bookings', ({ req, body }) => {
   const b = B.upsertStaffBooking(state, body, null);
   saveBooking(b, req, 'created');
+  audit(req, 'booking', `Added ${bookingWord(b)} ${A.bookingLabel(state.settings, b)}`, usedPastOverride(null, b) ? [OVERRIDE_CHANGE] : []);
   return b;
 }, { admin: true });
 
 route('PATCH', '/api/admin/bookings/:id', ({ req, params, body }) => {
-  const b = B.upsertStaffBooking(state, body, findBooking(params.id));
+  const existing = findBooking(params.id);
+  const before = { ...existing };
+  const b = B.upsertStaffBooking(state, body, existing);
   saveBooking(b, req, 'updated');
+  const changes = A.bookingChanges(state.settings, before, b);
+  if (usedPastOverride(before, b)) changes.unshift(OVERRIDE_CHANGE);
+  audit(req, 'booking', `Edited ${bookingWord(b)} ${A.bookingLabel(state.settings, b)}`, changes);
   return b;
 }, { admin: true });
 
 route('POST', '/api/admin/bookings/:id/action', ({ req, params, body }) => {
-  const b = B.applyAction(state, findBooking(params.id), body.action);
+  const existing = findBooking(params.id);
+  const before = { ...existing };
+  const b = B.applyAction(state, existing, body.action);
   saveBooking(b, req, body.action);
+  const what = ((b.history || []).slice(-1)[0] || {}).what || body.action;
+  audit(req, 'booking', `${what}: ${A.bookingLabel(state.settings, b)}`, A.bookingChanges(state.settings, before, b));
   return b;
 }, { admin: true });
 
@@ -404,15 +467,23 @@ route('DELETE', '/api/admin/bookings/:id', ({ req, params }) => {
   }
   state.bookings = state.bookings.filter((x) => x.id !== b.id);
   backend.deleteBooking(state, b.id);
+  audit(req, 'booking', `Deleted ${bookingWord(b)} ${A.bookingLabel(state.settings, b)}`);
   broadcast({ kind: 'booking', action: 'deleted', by: clientId(req), id: b.id, ref: b.ref, type: b.type });
   return { ok: true };
 }, { admin: true });
 
 // SJV Hall payments (staff only). Each change returns the full list so the screen can redraw.
 const hallResponse = (payment) => ({ payment, payments: Hall.list(state), summary: Hall.summary(state) });
-function hallChanged(req, action, p) {
+const hallText = (p) => `${p.date} · $${p.amount.toFixed(2)} · ${p.paidBy}`;
+function hallChanged(req, action, p, before) {
   saveMeta();
   broadcast({ kind: 'hall', action, by: clientId(req), id: p.id });
+  const changes = before
+    ? [['date', 'Date'], ['amount', 'Amount'], ['paidBy', 'Paid by']]
+      .filter(([k]) => before[k] !== p[k])
+      .map(([k, field]) => ({ field, from: k === 'amount' ? `$${before[k].toFixed(2)}` : before[k], to: k === 'amount' ? `$${p[k].toFixed(2)}` : p[k] }))
+    : [];
+  audit(req, 'hall', `${action === 'created' ? 'Added' : action === 'updated' ? 'Edited' : 'Deleted'} SJV Hall payment ${hallText(p)}`, changes);
 }
 
 route('GET', '/api/admin/hall-payments', () => hallResponse(null), { admin: true });
@@ -424,8 +495,9 @@ route('POST', '/api/admin/hall-payments', ({ req, body }) => {
 }, { admin: true });
 
 route('PATCH', '/api/admin/hall-payments/:id', ({ req, params, body }) => {
+  const before = { ...(state.hallPayments.find((x) => x.id === params.id) || {}) };
   const p = Hall.update(state, params.id, body);
-  hallChanged(req, 'updated', p);
+  hallChanged(req, 'updated', p, before);
   return hallResponse(p);
 }, { admin: true });
 
@@ -443,6 +515,7 @@ route('GET', '/api/admin/reports', ({ query }) => {
 route('GET', '/api/admin/reports.csv', ({ req, res, query }) => {
   const { rows, summary } = R.report(state, query);
   const name = `pickleball-report-${summary.from}-to-${summary.to}.csv`;
+  audit(req, 'data', `Downloaded the report CSV (${summary.from} to ${summary.to})`);
   send(req, res, 200, R.toCsv(state, rows), {
     'Content-Type': 'text/csv; charset=utf-8',
     'Content-Disposition': `attachment; filename="${name}"`,
@@ -453,8 +526,23 @@ route('GET', '/api/admin/reports.csv', ({ req, res, query }) => {
 route('GET', '/api/admin/backup', ({ req, res }) => {
   const { auth, sessionSecret: _secret, ...data } = state;
   const name = `pickleball-backup-${U.nowIn(state.settings.timezone).date}.json`;
+  audit(req, 'data', 'Downloaded a backup of all settings and bookings');
   send(req, res, 200, JSON.stringify(data, null, 1), {
     'Content-Type': 'application/json; charset=utf-8',
+    'Content-Disposition': `attachment; filename="${name}"`,
+    'Cache-Control': 'no-store',
+  });
+}, { admin: true, raw: true });
+
+// Activity log (staff only): read and download. Nothing in the app edits or deletes it.
+route('GET', '/api/admin/audit', ({ query }) => A.list(state, query), { admin: true });
+
+route('GET', '/api/admin/audit.csv', ({ req, res, query }) => {
+  const { entries } = A.list(state, { ...query, limit: A.MAX_ENTRIES });
+  const name = `pickleball-activity-log-${U.nowIn(state.settings.timezone).date}.csv`;
+  audit(req, 'data', 'Downloaded the activity log CSV');
+  send(req, res, 200, A.toCsv(state, entries), {
+    'Content-Type': 'text/csv; charset=utf-8',
     'Content-Disposition': `attachment; filename="${name}"`,
     'Cache-Control': 'no-store',
   });
@@ -563,6 +651,7 @@ async function start() {
   if (process.env.RESET_ADMIN_PASSWORD) {
     state.auth = U.hashPassword(process.env.RESET_ADMIN_PASSWORD);
     saveMeta();
+    audit(null, 'signin', 'Staff password reset from the RESET_ADMIN_PASSWORD setting', [], 'System');
     console.log('Staff password was reset from RESET_ADMIN_PASSWORD. Remove that setting now so it is not reused.');
   }
   sweep();

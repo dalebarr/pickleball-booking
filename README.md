@@ -30,6 +30,16 @@ everything from a dashboard. It looks and feels like an iPhone app, and it works
   (total paid in dollars and this month's amount), a 14-day revenue/bookings chart, a live "courts today" timeline, payments to verify, and upcoming bookings.
 - **Schedule**: day by day, one card per court with its bookings. Add phone bookings or block a court for the day
   (maintenance, clinics), and search every booking by name, email, phone or reference.
+- **Staff override for past dates**: staff can add a booking (or blocked time) on a date whose session has ended, or
+  move a booking to one, by turning on **Staff override** in the booking window. Without it the app still refuses past
+  dates, and players can never book them. Each override is noted in the booking's history and in the activity log.
+- **Activity log** (Settings → Activity Log): who signed in to the staff area and what they changed, for audit purposes.
+  Staff share one password, so each person enters **their name** when they sign in. The log records sign-ins, failed
+  sign-ins, sign-outs and password changes, every settings change (each field with its old and new value), bookings
+  added, edited (old and new values), moved with the staff override, confirmed, paid, cancelled or deleted, SJV Hall
+  payments, and backup and CSV downloads, with the time, the person's name, their device and IP address. Filter by type
+  or person, search, and download it as a CSV. Entries can't be edited or deleted in the app. The page keeps the newest
+  5,000 entries; with PostgreSQL every entry also stays in the `pb_audit` table.
 - **Walk-in** (staff only): book customers who arrive at the desk by picking a date and a court, with the same details
   as online booking (including booked hours) and the PLUS reserve option. Walk-ins aren't limited by the online player rules. Staff can pick any date, past
   or future (the players' booking window doesn't apply), including a court that is already booked (bookings share
@@ -135,7 +145,9 @@ copy `data/db.json` while the app is stopped.
 ## Security notes
 
 - Staff pages need the staff password. Passwords are stored as salted scrypt hashes, never as plain text.
-- Sign-in sessions are signed, HTTP-only cookies. Changing the password signs out every other device.
+- Sign-in sessions are signed, HTTP-only cookies that also carry the name given at sign-in. Changing the password signs
+  out every other device.
+- The activity log records staff sign-ins and changes (see above).
 - Sign-in attempts and online bookings are rate-limited per visitor.
 - Players can only see their own booking, and only with both the reference and the email used to book.
   The public availability grid never shows names.
@@ -148,6 +160,7 @@ server.js            HTTP server, API routes, static files
 lib/bookings.js      Booking rules: settings, pricing, availability, double-booking checks, actions
 lib/reports.js       Dashboard figures, filtered reports, CSV export
 lib/hall.js          SJV Hall payments
+lib/audit.js         Activity log: what changed, in words; filters and CSV
 lib/store.js         Storage: JSON file or PostgreSQL
 lib/util.js          Dates, validation, passwords
 public/              The app (index.html, app.js, styles.css, icons)

@@ -77,6 +77,7 @@
     megaphone: '<path d="M4 10v4h3l8 4.5v-13L7 10H4zM18 9.5a3.5 3.5 0 0 1 0 5"/>',
     trash: '<path d="M5 7h14M10 4h4M7 7l1 13h8l1-13M10.5 10.5v6M13.5 10.5v6"/>',
     pencil: '<path d="M5 19l1-4L16 5l3 3L9 18l-4 1zM14 7l3 3"/>',
+    log: '<path d="M4 12a8 8 0 1 0 2.35-5.65"/><path d="M4 4.5V9h4.5"/><path d="M12 8v4.5l3 1.8"/>',
     note: '<rect x="5" y="3.5" width="14" height="17" rx="2.5"/><path d="M8.5 8.5h7M8.5 12h7M8.5 15.5h4"/>',
     logout: '<path d="M14 4H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h7M11 12h9M17 9l3 3-3 3"/>',
     people: '<circle cx="9" cy="8.5" r="3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0M16 5.5a3 3 0 0 1 0 6M17.5 14a5 5 0 0 1 3 5"/>',
@@ -339,7 +340,7 @@
   // registers a refresh in live.handler; other people's new bookings also show a toast.
   // If the stream can't stay open, a slow poll keeps the screen current.
 
-  const live = { es: null, handler: null, debounce: null, retry: null };
+  const live = { es: null, handler: null, audit: null, debounce: null, retry: null };
 
   const LIVE_TOASTS = {
     created: (e) => `${e.source === 'walkin' ? 'New walk-in' : 'New booking'}: ${e.name}, ${courtName(e.court)}, ${dayLabel(e.date)} at ${fmt.time(e.start)}`,
@@ -362,6 +363,8 @@
     es.addEventListener('change', (msg) => {
       let e = {};
       try { e = JSON.parse(msg.data); } catch { return; }
+      // Activity log entries only matter to the Activity Log page.
+      if (e.kind === 'audit') { if (live.audit) live.audit(); return; }
       const fromOthers = e.by !== CLIENT_ID;
       if (fromOthers && e.kind === 'booking' && e.type === 'booking' && LIVE_TOASTS[e.action]) toast(LIVE_TOASTS[e.action](e));
       if (fromOthers && e.kind === 'settings') loadConfig().catch(() => {});
@@ -837,7 +840,9 @@
 
   /** Staff schedule for a date: one card per court with its bookings. */
   function staffCourtDay({ date, now, bookings, closedName, onAdd, onChanged }) {
-    const canAdd = !closedName && sessionOpen(date, now);
+    // Staff can add a booking on a past date too, with the staff override.
+    const canAdd = !closedName;
+    const ended = !sessionOpen(date, now);
     return h('div', { class: 'stack' }, CFG.courts.map((c) => {
       const onCourt = bookings.filter((b) => b.court === c.id).sort((a, b) => (a.start + a.ref).localeCompare(b.start + b.ref));
       const active = onCourt.filter((b) => b.status !== 'cancelled');
@@ -845,9 +850,12 @@
       const tag = closedName ? ['Closed', 'gray'] : blocked ? ['Blocked', 'indigo'] : active.length ? [`${active.length} booking${active.length === 1 ? '' : 's'}`, 'orange'] : ['Available', 'green'];
       const items = onCourt.map((b) => staffBookingCell(b, { onChanged }));
       if (canAdd && !blocked) {
-        items.push(cell({ ic: 'plus', title: 'New Booking', sub: `Whole session, ${sessionText(date)}`, cls: 'tint', onClick: () => onAdd(c.id) }));
+        items.push(cell({
+          ic: 'plus', title: 'New Booking', cls: 'tint', onClick: () => onAdd(c.id),
+          sub: `Whole session, ${sessionText(date)}${ended ? ' · past date, needs Staff override' : ''}`,
+        }));
       }
-      if (!items.length) items.push(cell({ title: closedName ? `Closed for ${closedName}` : 'No bookings', sub: closedName ? null : 'This session has ended.' }));
+      if (!items.length) items.push(cell({ title: closedName ? `Closed for ${closedName}` : 'No bookings' }));
       return group({
         title: c.name,
         aside: h('span', { class: 'chip', 'data-c': tag[1] }, h('span', { class: 'dot' }), tag[0]),
@@ -974,6 +982,7 @@
     '/admin/walkin': { view: viewWalkIn, area: 'admin' },
     '/admin/reports': { view: viewReports, area: 'admin' },
     '/admin/settings': { view: viewSettings, area: 'admin' },
+    '/admin/activity': { view: viewActivity, area: 'admin' },
     '/admin/login': { view: viewLogin, area: 'auth' },
     '/admin/setup': { view: viewSetup, area: 'auth' },
   };
@@ -984,7 +993,9 @@
 
   function shell(area, path) {
     const items = NAV[area === 'admin' ? 'admin' : 'public'];
-    const link = (p, label, ic, cls) => h('a', { class: cls, href: '#' + p, 'aria-current': p === path ? 'page' : null }, icon(ic), h('span', { text: label }));
+    // The Activity Log opens from Settings, so Settings stays highlighted there.
+    const navPath = path === '/admin/activity' ? '/admin/settings' : path;
+    const link = (p, label, ic, cls) => h('a', { class: cls, href: '#' + p, 'aria-current': p === navPath ? 'page' : null }, icon(ic), h('span', { text: label }));
     $('#tabbar').replaceChildren(...items.map(([p, l, ic]) => link(p, l, ic, 'tab')));
     const name = CFG && CFG.setupComplete ? CFG.facilityName : 'Court Booking';
     const foot = area === 'admin'
@@ -992,7 +1003,7 @@
         h('button', { type: 'button', class: 'side-link', onclick: signOut }, icon('logout'), h('span', { text: 'Sign out' }))]
       : [link('/admin', 'Staff sign in', 'lock', 'side-link')];
     $('#sidebar').replaceChildren(
-      h('div', { class: 'brand' }, brandMark('brand-mark'), h('div', null, h('div', { class: 'brand-name', text: name }), h('div', { class: 'brand-sub', text: area === 'admin' ? 'Staff' : 'Court booking' }))),
+      h('div', { class: 'brand' }, brandMark('brand-mark'), h('div', null, h('div', { class: 'brand-name', text: name }), h('div', { class: 'brand-sub', text: area === 'admin' ? ['Staff', ADMIN.staffName].filter(Boolean).join(' · ') : 'Court booking' }))),
       h('div', { class: 'side-label', text: area === 'admin' ? 'Manage' : 'Play' }),
       ...items.map(([p, l, ic]) => link(p, l, ic, 'side-link')),
       h('div', { class: 'side-foot' }, foot));
@@ -1046,6 +1057,7 @@
     }
     currentPath = path;
     live.handler = null;
+    live.audit = null;
     if (def.area === 'admin') liveConnect();
     else liveDisconnect();
     shell(def.area, path);
@@ -1684,6 +1696,8 @@
 
   async function viewLogin(main) {
     const pg = page(main, { title: 'Staff Sign In', left: h('a', { class: 'btn btn-plain', href: '#/book' }, icon('back'), 'Booking site') });
+    // Staff share one password, so each person gives their name for the activity log.
+    const who = h('input', { autocomplete: 'name', maxlength: 40, placeholder: 'Required', value: prefs.get('staffName', '') });
     const pw = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Required' });
     const btn = h('button', { type: 'submit', class: 'btn btn-filled btn-lg', text: 'Sign In' });
     const errBox = h('div');
@@ -1692,10 +1706,16 @@
       onsubmit: async (e) => {
         e.preventDefault();
         errBox.replaceChildren();
+        if (!who.value.trim()) {
+          errBox.replaceChildren(banner('alert', 'Enter your name. It’s recorded in the activity log.', 'error'));
+          who.focus();
+          return;
+        }
         if (!pw.value) { pw.focus(); return; }
         btn.disabled = true;
         try {
-          await api('/api/admin/login', { method: 'POST', body: { password: pw.value } });
+          await api('/api/admin/login', { method: 'POST', body: { name: who.value.trim(), password: pw.value } });
+          prefs.set('staffName', who.value.trim());
           toast('Signed in');
           go('/admin');
         } catch (err) {
@@ -1709,9 +1729,12 @@
     brandMark('auth-logo'),
     h('p', { class: 'muted', text: `Sign in to manage bookings, payments, reports and settings for ${CFG.facilityName}.` }),
     errBox,
-    group({ items: [field('Password', pw)], foot: 'Forgot the password? Whoever hosts the app can reset it with the RESET_ADMIN_PASSWORD setting (see the README).' }),
+    group({
+      items: [field('Your name', who), field('Password', pw)],
+      foot: 'Your name goes in the activity log with what you change. Forgot the password? Whoever hosts the app can reset it with the RESET_ADMIN_PASSWORD setting (see the README).',
+    }),
     btn));
-    pw.focus();
+    (who.value ? pw : who).focus();
   }
 
   function timeZoneSelect(value) {
@@ -1739,6 +1762,7 @@
     const weOpenIn = select(timeOptions(0, 23 * 60 + 30), '07:00');
     const weCloseIn = select(timeOptions(60, 1440), '22:00');
     const rateIn = h('input', { type: 'number', inputmode: 'decimal', min: 0, step: '0.01', value: '20', class: 'right' });
+    const whoIn = h('input', { autocomplete: 'name', maxlength: 40, placeholder: 'Required' });
     const pw1 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'At least 8 characters' });
     const pw2 = h('input', { type: 'password', autocomplete: 'new-password', placeholder: 'Type it again' });
     const errBox = h('div');
@@ -1749,6 +1773,7 @@
         e.preventDefault();
         errBox.replaceChildren();
         const problem = !nameIn.value.trim() ? [nameIn, 'Enter your club’s name.']
+          : !whoIn.value.trim() ? [whoIn, 'Enter your name.']
           : pw1.value.length < 8 ? [pw1, 'Choose a password with at least 8 characters.']
             : pw1.value !== pw2.value ? [pw2, 'The two passwords don’t match.'] : null;
         if (problem) {
@@ -1761,6 +1786,7 @@
           await api('/api/admin/setup', {
             method: 'POST',
             body: {
+              name: whoIn.value.trim(),
               password: pw1.value,
               settings: {
                 facilityName: nameIn.value.trim(), timezone: tzIn.value, currency: curIn.value, courtCount: courts.get(),
@@ -1769,6 +1795,7 @@
               },
             },
           });
+          prefs.set('staffName', whoIn.value.trim());
           toast('Your club is ready');
           go('/admin');
         } catch (err) {
@@ -1785,7 +1812,7 @@
     group({ title: 'Weekday hours (Mon–Thu)', items: [field('Opens', wdOpenIn), field('Closes', wdCloseIn)] }),
     group({ title: 'Weekend hours (Fri–Sun)', items: [field('Opens', weOpenIn), field('Closes', weCloseIn)] }),
     group({ title: 'Price', items: [field('Rate per player / hr', rateIn)], foot: 'Amount due = number of players × booked hours × rate per hour.' }),
-    group({ title: 'Staff password', items: [field('Password', pw1), field('Confirm', pw2)], foot: 'Share it only with staff who manage bookings.' }),
+    group({ title: 'Staff password', items: [field('Your name', whoIn), field('Password', pw1), field('Confirm', pw2)], foot: 'Share the password only with staff who manage bookings. Each person gives their name when they sign in, for the activity log.' }),
     btn));
     nameIn.focus();
   }
@@ -1916,21 +1943,37 @@
       status: e.status && e.status !== 'blocked' ? e.status : 'confirmed',
       paymentReference: e.paymentReference || '',
       plus: Boolean(e.plus),
+      overridePast: false, // staff override: save on a date whose session has ended
     };
     let amountTouched = isEdit;
     // That date's session: weekday (Mon–Thu) or weekend (Fri–Sun) opening hours.
     const sessionOf = (d) => ({ start: hoursFor(d).open, duration: sessionMinutes(d) });
-    if (!isEdit) {
-      // New bookings are for the whole session, on a date whose session hasn't ended.
+    if (!isEdit && !init.date) {
+      // New bookings start on a date whose session hasn't ended. A past date chosen on
+      // the Schedule is kept: staff can save it with the override below.
       const now = clubNow();
       if (!sessionOpen(S.date, now)) S.date = sessionOpen(now.date, now) ? now.date : addDays(now.date, 1);
     }
-    const pastMessage = 'That date’s session has already ended. Choose today (before closing time) or a future date.';
+    const pastMessage = 'That date’s session has already ended. To save it on a past date anyway, turn on Staff override under the date.';
     // Walk-ins can be recorded or moved to any date, past included.
     const pastOk = isEdit && e.source === 'walkin';
     // A booking moved to another date or court becomes a whole-session booking;
     // otherwise an existing booking keeps its original time.
     const isMoved = () => !isEdit || S.date !== e.date || S.court !== e.court;
+    // Other bookings put on a date whose session has ended need the staff override.
+    const needsOverride = () => isMoved() && !pastOk && !sessionOpen(S.date);
+    const pastBox = h('div');
+    function syncPast() {
+      if (!needsOverride()) {
+        S.overridePast = false;
+        pastBox.replaceChildren();
+        return;
+      }
+      const what = S.type === 'block' ? 'blocked time' : 'booking';
+      pastBox.replaceChildren(h('div', { class: 'stack', style: { gap: '10px' } },
+        banner('clock', [h('strong', { text: 'This date has passed' }), h('span', { text: `The session on ${fmt.dateLong(S.date)} has already ended. As staff you can still save the ${what} on this date with Staff override. It’s recorded in the activity log.` })], 'warn'),
+        group({ items: [cell({ ic: 'key', c: 'orange', title: 'Staff override', sub: 'Allow saving on a past date', right: toggle(S.overridePast, (v) => { S.overridePast = v; }, 'Staff override') })] })));
+    }
     function applySession() {
       const keep = !isMoved();
       S.start = keep ? e.start : sessionOf(S.date).start;
@@ -1969,13 +2012,14 @@
       endNote.textContent = S.start === session.start && S.duration === session.duration
         ? `Whole session: ${isWeekend(S.date) ? 'weekend (Fri–Sun)' : 'weekday (Mon–Thu)'} opening hours from Settings.`
         : 'This booking keeps its original time. Changing the date or court makes it a whole-session booking.';
+      syncPast();
       syncPrice();
     }
 
     function build() {
       sh.setTitle(isEdit ? (S.type === 'block' ? 'Edit Blocked Time' : 'Edit Booking') : (S.type === 'block' ? 'Block Court Time' : 'New Booking'));
       const dateIn = h('input', {
-        type: 'date', value: S.date, min: isEdit ? null : clubNow().date,
+        type: 'date', value: S.date,
         onchange: (ev) => {
           if (!ev.target.value) return;
           S.date = ev.target.value;
@@ -1996,6 +2040,7 @@
         ],
         foot: endNote,
       }));
+      nodes.push(pastBox);
       if (S.type === 'block') {
         hoursStep = null;
         const reason = h('input', { maxlength: 80, placeholder: 'e.g. Maintenance, coaching clinic', value: S.name === 'Court blocked' ? '' : S.name, oninput: (ev) => { S.name = ev.target.value; } });
@@ -2044,7 +2089,7 @@
         return;
       }
       const moved = isMoved();
-      if (moved && !pastOk && !sessionOpen(S.date)) {
+      if (needsOverride() && !S.overridePast) {
         errBox.replaceChildren(banner('alert', pastMessage, 'error'));
         sh.body.scrollTop = 0;
         return;
@@ -3087,6 +3132,7 @@
           items: [
             cell({ ic: 'hall', c: 'orange', title: 'SJV Hall Payment', sub: 'Record, edit or delete payments for the hall', chevron: true, onClick: () => openHallPayments() }),
             cell({ ic: 'key', c: 'gray', title: 'Change Password', chevron: true, onClick: openPasswordSheet }),
+            cell({ ic: 'log', c: 'indigo', title: 'Activity Log', sub: 'Who signed in and what they changed', href: '#/admin/activity', chevron: true }),
             cell({ ic: 'download', c: 'blue', title: 'Download Backup', sub: 'All settings and bookings as a JSON file', href: '/api/admin/backup', download: '' }),
             cell({ ic: 'globe', c: 'tint', title: 'Open Booking Site', href: '#/book', chevron: true }),
             cell({ ic: 'logout', c: 'red', title: 'Sign Out', cls: 'danger', onClick: signOut }),
@@ -3156,6 +3202,110 @@
       settingsFocus = null;
       if (target) requestAnimationFrame(() => target.scrollIntoView({ block: 'start' }));
     }
+  }
+
+  // =====================================================================================
+  // Staff: Activity log (who signed in and what they changed, for audit)
+  // =====================================================================================
+
+  const AUDIT_KINDS = {
+    signin: ['Sign-ins', 'lock', 'gray'],
+    settings: ['Settings', 'sliders', 'blue'],
+    booking: ['Bookings', 'calendar', 'tint'],
+    hall: ['SJV Hall payments', 'hall', 'orange'],
+    data: ['Backups and exports', 'download', 'indigo'],
+  };
+
+  async function viewActivity(main) {
+    const pg = page(main, {
+      title: 'Activity Log',
+      subtitle: [meta('log', 'Who signed in to the staff area and what they changed')],
+      left: h('a', { class: 'btn btn-plain', href: '#/admin/settings' }, icon('back'), 'Settings'),
+    });
+    const F = { q: '', kind: '', who: '' };
+    const searchIn = h('input', { type: 'search', placeholder: 'Search names, changes, devices or IP addresses', 'aria-label': 'Search the activity log' });
+    const kindSel = select([{ value: '', label: 'All activity' }, ...Object.entries(AUDIT_KINDS).map(([v, [l]]) => ({ value: v, label: l }))], '', {
+      onchange: (ev) => { F.kind = ev.target.value; load(); },
+    });
+    const whoSel = select([{ value: '', label: 'Everyone' }], '', { onchange: (ev) => { F.who = ev.target.value; load(); } });
+    const csvLink = cell({ ic: 'download', c: 'blue', title: 'Download CSV', sub: 'The entries that match these filters', href: '/api/admin/audit.csv', download: '' });
+    const count = h('p', { class: 'group-foot' });
+    const box = h('div', { class: 'stack' }, loading());
+    pg.content.append(
+      h('div', { class: 'search' }, icon('search'), searchIn),
+      group({ title: 'Filter', items: [field('Type', kindSel), field('Staff', whoSel), csvLink], foot: count }),
+      box);
+
+    const zone = CFG.timezone || 'UTC';
+    const dayKey = (iso) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+    const timeOf = (iso) => new Intl.DateTimeFormat(undefined, { timeZone: zone, hour: 'numeric', minute: '2-digit' }).format(new Date(iso));
+    const qs = (extra = {}) => new URLSearchParams(Object.entries({ ...F, ...extra }).filter(([, v]) => v !== '' && v !== undefined)).toString();
+
+    function entryCell(e) {
+      const [, ic, c] = AUDIT_KINDS[e.kind] || AUDIT_KINDS.data;
+      return h('div', { class: 'cell has-icon audit-entry' },
+        h('span', { class: 'cell-icon', 'data-c': c }, icon(ic)),
+        h('div', { class: 'cell-main' },
+          h('div', { class: 'cell-title', text: e.summary }),
+          h('div', { class: 'cell-sub' }, h('strong', { text: e.who }), [timeOf(e.at), e.device, e.ip].filter(Boolean).map((x) => ` · ${x}`).join('')),
+          e.changes.length
+            ? h('ul', { class: 'audit-changes' }, e.changes.map((ch) => h('li', null,
+              h('span', { class: 'k', text: ch.field }),
+              h('span', { class: 'v' },
+                ch.from ? h('span', { class: ch.to ? 'from' : 'from removed', text: ch.from }) : null,
+                ch.from && ch.to ? ' → ' : null,
+                ch.to ? h('span', { class: 'to', text: ch.to }) : null))))
+            : null));
+    }
+
+    let entries = [];
+    let reqId = 0;
+    async function load({ more = false, quiet = false } = {}) {
+      const id = ++reqId;
+      if (!more && !quiet) box.replaceChildren(loading());
+      try {
+        // A quiet refresh (someone else changed something) keeps the pages already loaded.
+        const limit = quiet ? Math.max(100, entries.length) : 100;
+        const r = await api(`/api/admin/audit?${qs({ limit, before: more && entries.length ? entries[entries.length - 1].id : '' })}`);
+        if (id !== reqId) return;
+        entries = more ? entries.concat(r.entries) : r.entries;
+        whoSel.replaceChildren(...[{ value: '', label: 'Everyone' }, ...r.people.map((p) => ({ value: p, label: p }))]
+          .map((o) => h('option', { value: o.value, text: o.label })));
+        whoSel.value = F.who;
+        csvLink.setAttribute('href', `/api/admin/audit.csv?${qs()}`);
+        count.textContent = `Showing ${fmt.num(entries.length)}${r.hasMore ? '+' : ''} of ${fmt.num(r.total)} entries, newest first. ` +
+          'Entries can’t be edited or deleted. Times are in the club’s time zone.';
+        draw(r.hasMore);
+      } catch (err) {
+        if (id === reqId) handleError(err);
+      }
+    }
+
+    function draw(hasMore) {
+      if (!entries.length) {
+        box.replaceChildren(emptyState('log', F.q || F.kind || F.who ? 'No matching activity' : 'No activity yet',
+          F.q || F.kind || F.who ? 'Try another search or filter.' : 'Sign-ins and changes will show here.'));
+        return;
+      }
+      const days = new Map();
+      for (const e of entries) {
+        const k = dayKey(e.at);
+        if (!days.has(k)) days.set(k, []);
+        days.get(k).push(e);
+      }
+      box.replaceChildren(
+        ...[...days].map(([k, list]) => group({ title: dayLabel(k) === 'Today' || dayLabel(k) === 'Yesterday' ? `${dayLabel(k)}, ${fmt.dateShort(k)}` : fmt.dateLong(k), items: list.map(entryCell) })),
+        hasMore ? h('button', { type: 'button', class: 'btn btn-tinted', style: { justifySelf: 'center' }, text: 'Load More', onclick: () => load({ more: true }) }) : '');
+    }
+
+    let searchTimer;
+    searchIn.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { F.q = searchIn.value.trim(); load(); }, 250);
+    });
+    let liveTimer;
+    live.audit = () => { clearTimeout(liveTimer); liveTimer = setTimeout(() => load({ quiet: true }), 400); };
+    await load();
   }
 
   // =====================================================================================
